@@ -238,3 +238,5 @@ class TokamakerEquilibrium:
         ax_q.set_ylabel('q')
         ax_pres.set_ylabel('Pressure (Pa)')
         ax_gfun.set_ylabel(r'$g=R*B_\mathrm{tor}$ (T*m)')
+
+        return fig, (ax_mesh, ax_psi, ax_q, ax_pres, ax_gfun)

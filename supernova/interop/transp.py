@@ -63,6 +63,9 @@ class TranspWrapper:
         if self.nrad <= 0:
             raise RuntimeError(f"The current TRANSP file has an invalid number of radial zones: {self.nrad}")
 
+        # We load also the wall position.
+        self.Rwall = self.data.RLIM.isel(TIME3=0).values * unyt.cm
+        self.zwall = self.data.YLIM.isel(TIME3=0).values * unyt.cm
 
     def refine(self, 
                times: list[float],
@@ -216,7 +219,7 @@ class TranspWrapper:
                           })
 
         # Re-solving every time slice with TokaMaker.
-        self.equilibria = {}
+        self.equilibria = list()
         for i, t in enumerate(unique_times):
             warm = {}
             if warm_start:
@@ -233,6 +236,6 @@ class TranspWrapper:
                                        qfun=qprofs[i],
                                        **warm)
             equ.solve(dx=dx, n_max_iter=n_max_iter, tol=tol)
-            self.equilibria[float(t)] = equ
+            self.equilibria.append(equ)
 
         return self.equilibria
