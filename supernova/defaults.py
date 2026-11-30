@@ -18,7 +18,7 @@ SOUND_MODEL = "ideal"
 CONTINUUM_BRANCHES = "slow_sound"
 
 # the frequency search
-NEV = 4
+NEV = 20
 TOL = 1.0e-8
 MAXIT = 100
 REGION_VSCALE = 0.25
