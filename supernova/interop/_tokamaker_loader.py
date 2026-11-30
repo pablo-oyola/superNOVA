@@ -15,8 +15,9 @@ except ImportError:
 
 import os
 
-if hasattr(os.environ, 'OFT_NTHREADS'):
+if 'OFT_NTHREADS' in os.environ:
     nthreads = int(os.environ['OFT_NTHREADS'])
 else:
     nthreads = 2
+
 oft_env = OFT_env(nthreads=nthreads)
