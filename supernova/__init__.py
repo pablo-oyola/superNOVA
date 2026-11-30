@@ -39,3 +39,5 @@ from supernova.solve.multigrid import (
     MultigridSolver,
 )
 from supernova.solve.stability import StabilitySolver
+from supernova.interop.tokamaker import TokamakerEquilibrium
+from supernova.interop.transp import TranspWrapper
