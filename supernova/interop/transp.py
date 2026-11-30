@@ -1,0 +1,211 @@
+
+import numpy as np
+import matplotlib.pyplot as plt
+import xarray as xr
+import unyt
+from os.path import Path
+from typing import Union
+from scipy.interpolate import InterpolatedUnivariateSpline, LinearNDInterpolator
+
+from numba import njit, prange
+
+@njit(cache=True, nogil=True, parallel=True)
+def _reconstruct_surface(Rcos: float, Rsin: float, 
+                         zsin: float, zcos: float, 
+                         mpol: int,
+                         Rflux: float, zflux: float, ntheta: int):
+    """
+    Accelerator for the rebuilding the surfaces.
+    """
+    nt   = Rcos.shape[0]
+    nrad = Rcos.shape[1]
+    nmpol = Rcos.shape[2]
+
+    assert np.all(Rcos.shape == Rsin.shape), "Rcos and Rsin shape must match."
+    assert np.all(Rcos.shape == zsin.shape), "Rcos and zsin shape must match."
+    assert np.all(Rcos.shape == zcos.shape), "Rcos and zcos shape must match."
+    assert np.all(Rflux.shape == zflux.shape), "Rflux and zflux shape must match."
+    assert np.all(Rflux.shape == (nt, nrad, ntheta)), "Rflux and zflux shape must match the expected dimensions."
+
+    theta = np.linspace(0, 2*np.pi, ntheta)
+
+    for it in prange(nt):
+        for ir in prange(nrad):
+            for im in range(nmpol):
+                m = mpol[im]
+                Rflux[it, ir, :] += Rcos[it, ir, im] * np.cos(m * theta) + \
+                                    Rsin[it, ir, im] * np.sin(m * theta)
+                zflux[it, ir, :] += zcos[it, ir, im] * np.cos(m * theta) + \
+                                    zsin[it, ir, im] * np.sin(m * theta)
+
+
+class transp_wrapper:
+    """
+    From a given input equilibrium, this will apply a simple refinement.
+    """
+    def __init__(self, transpid: Union[Path, str]):
+        self.path = Path(transpid)
+
+        if not self.path.exists():
+            raise FileNotFoundError(f"File {self.path} does not exist.")
+
+        # Opening the TRANSP file and reading the data.
+        try:
+            self.data = xr.open_datatree(self.path)
+        except Exception as e:
+            raise RuntimeError(f"Failed to open TRANSP file {self.path}: {e}") from e
+
+        # We read now the number of radial points from the RMC00 array.
+        self.nrad = len(self.data['RMC00'].isel(TIME3=0).values)
+
+        if self.nrad <= 0:
+            raise RuntimeError(f"The current TRANSP file has an invalid number of radial zones: {self.nrad}")
+
+
+    def refine(self, 
+               times: list[float],
+               dx: unyt.unyt_quantity = 1.0 * unyt.cm, 
+               n_max_iter: int = 40, 
+               tol: float = 1e-6, 
+               warm_start: bool = True):
+        """
+        Will run the refinement of the equilibrium for all the times specified.
+
+        Parameters
+        ----------
+        dx : unyt.unyt_quantity
+            The radial resolution to use for the refinement.
+        times : list[float], optional
+            Time points to refine. 
+        n_max_iter : int
+            The maximum number of iterations to run for the refinement.
+        tol : float
+            The tolerance for the refinement convergence.
+        warm_start : bool
+            Using the TRANSP equilibrium surfaces as the initial guess. If false,
+            a simple current profile is used.
+        """
+        # Checking the inputs.
+        if dx.v <= 0.0:
+            raise ValueError(f"dx must be positive, got {dx}")
+
+        # We need to check that the time inputs are within the range of the TRANSP data.
+        times_transp = self.data.TIME3.values
+        time_min = float(times_transp.min().values)
+        time_max = float(times_transp.max().values)
+
+        for t in times:
+            if t < time_min or t > time_max:
+                raise ValueError(f"Time {t} is out of bounds for the TRANSP data. Valid range is [{time_min}, {time_max}]")
+
+        # We will now get the nearest time for all the reconstructions and drop duplicates.
+        unique_times = np.unique([float(self.data.TIME3.sel(TIME3=t, method='nearest').values) for t in times])
+        ntimes = len(unique_times)
+
+        if n_max_iter <= 0:
+            raise ValueError(f"n_max_iter must be positive, got {n_max_iter}")
+
+        if tol <= 0.0:
+            raise ValueError(f"tol must be positive, got {tol}")
+
+        # Let's load the profiles and the equilibrium for each time specified.
+        zaxis = self.data.YAXIS.sel(TIME3=unique_times, method='nearest').values * unyt.cm
+        Raxis = self.data.RAXIS.sel(TIME3=unique_times, method='nearest').values * unyt.cm
+        Ip = self.data.PCUR.sel(TIME3=unique_times, method='nearest').values * unyt.A
+        qprofs    = self.data.Q.sel(TIME3=unique_times, method='nearest').values
+        densities = self.data.NE.sel(TIME3=unique_times, method='nearest').values * unyt.cm**-3
+        plflx = self.data.PLFLX.sel(TIME3=unique_times, method='nearest').values * unyt.Wb / unyt.rad
+        psi_edge = plflx[-1]
+
+        # Pressure is evaluated on the edge of the cells instead.
+        pressures = self.data.PMHD_IN.sel(TIME3=unique_times, method='nearest').values * unyt.Pa
+        xpres     = self.data.X.sel(TIME3=unique_times, method='nearest').values
+        xb = self.data.XB.sel(TIME3=unique_times, method='nearest').values
+
+        # Reading the gfun
+        Baxis_R = self.data.BZXR.sel(TIME3=unique_times, method='nearest').values * unyt.T * unyt.cm
+        gfun = self.data.GFUNC.sel(TIME3=unique_times, method='nearest').values * Baxis_R
+
+        pres = np.zeros_like((ntimes, xb.size)) * unyt.Pa
+        for i in range(ntimes):
+            intrp = InterpolatedUnivariateSpline(xpres[i], pressures[i].to('Pa').v)
+            pres[i] = intrp(xb[i])
+
+        # Let's read the flux surfaces from TRANSP.
+        rcos = {m: self.data[f'RMC{m:02d}'].sel(TIME3=unique_times, method='nearest') * unyt.cm for m in range(99)
+                if f'RMC{m:02d}' in self.data}
+        rsin = {m: self.data[f'RMS{m:02d}'].sel(TIME3=unique_times, method='nearest') * unyt.cm for m in range(99)
+                if f'RMS{m:02d}' in self.data}
+        zcos = {m: self.data[f'YMC{m:02d}'].sel(TIME3=unique_times, method='nearest') * unyt.cm for m in range(99)
+                if f'YMC{m:02d}' in self.data}
+        zsin = {m: self.data[f'YMS{m:02d}'].sel(TIME3=unique_times, method='nearest') * unyt.cm for m in range(99)
+                if f'YMS{m:02d}' in self.data}
+
+        # Adding the 0-component:
+        rsin[0] = rcos[0] * 0.0
+        zsin[0] = np.zeros(self.nrad) * unyt.cm
+
+        # We now need to sort them.
+        mpol_list1 = np.sort(np.array(list(rcos.keys())))
+        mpol_list2 = np.sort(np.array(list(rsin.keys())))
+        mpol_list3 = np.sort(np.array(list(zcos.keys())))
+        mpol_list4 = np.sort(np.array(list(zsin.keys())))
+
+        # We take the maximal (union) of all the poloidal mode numbers available
+        # from TRANSP and we pad them.
+        mpol_list = np.unique(np.concatenate(mpol_list1, mpol_list2,
+                                             mpol_list3, mpol_list4))
+        rcos_array = np.empty((ntimes, self.nrad, len(mpol_list)), dtype=np.float64)
+        rsin_array = np.empty((ntimes, self.nrad, len(mpol_list)), dtype=np.float64)
+        zcos_array = np.empty((ntimes, self.nrad, len(mpol_list)), dtype=np.float64)
+        zsin_array = np.empty((ntimes, self.nrad, len(mpol_list)), dtype=np.float64)
+
+        for ii, m in enumerate(mpol_list):
+            if m in rcos:
+                rcos_array[..., ii] = rcos[m].values
+            else:
+                rcos_array[..., ii] = 0.0
+
+            if m in rsin:
+                rsin_array[..., ii] = rsin[m].values
+            else:
+                rsin_array[..., ii] = 0.0
+
+            if m in zcos:
+                zcos_array[..., ii] = zcos[m].values
+            else:
+                zcos_array[..., ii] = 0.0
+
+            if m in zsin:
+                zsin_array[..., ii] = zsin[m].values
+            else:
+                zsin_array[..., ii] = 0.0
+
+        ntheta = 1024
+        Rflux = np.empty((ntimes, self.nrad, ntheta), dtype=np.float64)
+        zflux = np.empty((ntimes, self.nrad, ntheta), dtype=np.float64)
+
+        # Reconstructing the flux surfaces.
+        _reconstruct_surface(rcos_array, rsin_array, 
+                             zsin_array, zcos_array, 
+                             mpol_list,
+                             Rflux, zflux, ntheta)
+
+        # And we decorate them with an xarray.
+        Rflux = xr.DataArray(Rflux, 
+                             dims=('time', 'radial', 'theta'),
+                             coords = {
+                                 'time': unique_times,
+                                 'theta': np.linspace(0, 2*np.pi, ntheta)
+                             })
+        zflux = xr.DataArray(zflux, 
+                             dims=('time', 'radial', 'theta'),
+                             coords = {
+                                 'time': unique_times,
+                                 'theta': np.linspace(0, 2*np.pi, ntheta)
+                             })
+        xb = xr.DataArray(self.xb,
+                          dims=('time', 'radial'),
+                          coords = {
+                              'time': unique_times,
+                          })
