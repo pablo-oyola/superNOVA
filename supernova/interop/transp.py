@@ -11,6 +11,14 @@ from numba import njit, prange
 
 from .tokamaker import TokamakerEquilibrium
 
+from typing import Union, List
+
+from pycocos import Equilibrium
+from ..equilibrium import superEquilibrium
+from ..radial import Profile
+
+EquilibriumType = Union[List[Equilibrium], List[superEquilibrium]]
+
 @njit(cache=True, nogil=True, parallel=True)
 def _reconstruct_surface(Rcos: float, Rsin: float, 
                          zsin: float, zcos: float, 
@@ -72,7 +80,9 @@ class TranspWrapper:
                dx: unyt.unyt_quantity = 1.0 * unyt.cm, 
                n_max_iter: int = 40, 
                tol: float = 1e-6, 
-               warm_start: bool = True):
+               warm_start: bool = True,
+               build_supernova_equilibrium: bool = True,
+               m_max: int = 128) -> EquilibriumType:
         """
         Will run the refinement of the equilibrium for all the times specified.
 
@@ -89,6 +99,10 @@ class TranspWrapper:
         warm_start : bool
             Using the TRANSP equilibrium surfaces as the initial guess. If false,
             a simple current profile is used.
+        build_supernova_equilibrium : bool
+            Whether to build the superNOVA superEquilibrium object.
+        m_max : int
+            The maximum number of poloidal modes to use for the superEquilibrium.
         """
         # Checking the inputs.
         if dx.v <= 0.0:
@@ -112,6 +126,9 @@ class TranspWrapper:
 
         if tol <= 0.0:
             raise ValueError(f"tol must be positive, got {tol}")
+
+        if build_supernova_equilibrium and m_max <= 0:
+            raise ValueError(f"m_max must be positive when building superEquilibrium, got {m_max}")
 
         # Let's load the profiles and the equilibrium for each time specified.
         # Scalars (RAXIS, YAXIS, PCUR, BZXR) live on TIME, profiles on TIME3.
@@ -227,7 +244,7 @@ class TranspWrapper:
                             psi_z=zflux[i].values * unyt.cm,
                             psi=plflx[i][:, None] * np.ones((1, ntheta)))
 
-            equ = TokamakerEquilibrium(Rlcfs=Rflux[i, -1].values * unyt.cm,
+            tokmak = TokamakerEquilibrium(Rlcfs=Rflux[i, -1].values * unyt.cm,
                                        zlcfs=zflux[i, -1].values * unyt.cm,
                                        psi_1d=plflx[i],
                                        gfun=gfun[i],
@@ -235,7 +252,37 @@ class TranspWrapper:
                                        Ip=Ip[i],
                                        qfun=qprofs[i],
                                        **warm)
-            equ.solve(dx=dx, n_max_iter=n_max_iter, tol=tol)
+            equ = tokmak.solve(dx=dx, n_max_iter=n_max_iter, tol=tol,
+                             return_as_equilibrium=build_supernova_equilibrium)
+
+            if build_supernova_equilibrium:
+                # We have now that equ is actually an "Equilibrium" object,
+                # that we can now use to build the superEquilibrium object.
+                idens = densities[i].to('m**-3').v
+                ipres = pres[i].to('Pa').v
+
+                # We build the radial profiles on rhopol.
+                psipol = plflx[i] / psi_edge[i]
+                rhopol = np.sqrt(psipol)
+
+                common_rhopol = np.linspace(0.0, 1.0, 1024)
+                idens = InterpolatedUnivariateSpline(rhopol, idens)(common_rhopol)
+                ipres = InterpolatedUnivariateSpline(rhopol, ipres)(common_rhopol)
+
+                # WE now fill the Profile objects.
+                idens = Profile(x=common_rhopol, F_nm=idens[:, None, None],
+                                attrs={'units': 'm**-3', 
+                                       'quantity': 'density', 
+                                       'source': 'TRANSP file {self.path}'})
+                ipres = Profile(x=common_rhopol, F_nm=ipres[:, None, None],
+                                attrs={'units': 'Pa', 
+                                       'quantity': 'pressure', 
+                                       'source': 'TRANSP file {self.path}'})
+                iequ = superEquilibrium(equ=equ, density=idens, pressure=ipres,
+                                        m_max=m_max)
+
+                equ = iequ  # We replace the equ with the superEquilibrium object.
+                
             self.equilibria.append(equ)
 
         return self.equilibria
