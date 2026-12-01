@@ -117,7 +117,8 @@ class TokamakerEquilibrium:
     @accepts(dx=u_length)
     def solve(self, dx: unyt.unyt_quantity, 
               order: int=3, npsi_intrp: int=100,
-              n_max_iter: int=40, tol: float=1e-6) -> Equilibrium:
+              n_max_iter: int=40, tol: float=1e-6,
+              return_as_equilibrium: bool=True) -> Union[TokaMaker_equilibrium, Equilibrium]:
         """
         Using the Tokamaker to refine the equilibrium into a given resolution.
         """
@@ -201,9 +202,13 @@ class TokamakerEquilibrium:
         sol = self.mygs.solve()
 
         # After solving we return the Equilibrium object.
-        # return self.get_Equilibrium()
+        if return_as_equilibrium:
+            return self.get_Equilibrium()
+        else:
+            return sol
 
-    def get_Equilibrium(self, nr: int=256, nz: int=257, pad: float=0.05) -> Equilibrium:
+    def get_Equilibrium(self, nr: int=256, nz: int=257, pad: float=0.05,
+                        npsi: int=101) -> Equilibrium:
         """
         Build the Equilibrium object so things like the coordinates
         and the superNOVA code workflow fit right in.
@@ -212,6 +217,9 @@ class TokamakerEquilibrium:
         mesh ends at the LCFS and its field evaluators return stale values
         outside it, so there psi and B are continued by a first-order Taylor
         step from the nearest point of the mesh boundary.
+
+        The 1-D profiles F, p and q are passed on `npsi` points uniform in
+        normalized poloidal flux, from the axis to the LCFS.
         """
 
         # Let's check if there is already a solution.
@@ -268,7 +276,18 @@ class TokamakerEquilibrium:
         # We evaluate the flux at the axis to ensure consistency.
         psi_ax = self.psi_edge - float(psi_intrp.eval((Raxis, zaxis))[0])
 
-        return Equilibrium(rgrid=R, zgrid=Z,
+        # 1-D profiles on a uniform normalized-flux grid, axis to LCFS.
+        # TokaMaker's pressure is zero on the LCFS, so the input edge
+        # pressure is added back; q cannot be traced on the LCFS itself,
+        # so its last point is taken just inside it.
+        psi_n = np.linspace(0.0, 1.0, npsi)
+        _, fpol, _, pres_tm, _ = self.mygs.get_profiles(psi=psi_n)
+        _, qprof, *_ = self.mygs.get_q(psi=np.minimum(psi_n, 1.0 - 1.0e-4))
+        profiles = {'fpol': fpol,
+                    'pres': pres_tm + float(self.pres[-1]),
+                    'q': qprof}
+
+        out = Equilibrium(rgrid=R, zgrid=Z,
                            br=B[:, :, 0], bphi=B[:, :, 1], bz=B[:, :, 2],
                            psi=psi,
                            psi_edge=self.psi_edge,
@@ -277,9 +296,10 @@ class TokamakerEquilibrium:
                            phiclockwise=False,
                            Raxis=Raxis, zaxis=zaxis,
                            R_boundary=Rl,
-                           z_boundary=Zl)
+                           z_boundary=Zl,
+                           profiles=profiles)
 
-
+        return out
 
     def plot_solution(self):
         """
