@@ -10,6 +10,7 @@ try:
     from OpenFUSIONToolkit.TokaMaker.meshing import gs_Domain
     from OpenFUSIONToolkit.TokaMaker.util import create_isoflux, read_eqdsk
     from OpenFUSIONToolkit.util import mu0
+    from OpenFUSIONToolkit.TokaMaker._core import TokaMaker_equilibrium
 except ImportError:
     raise ImportError("OpenFUSIONToolkit not found -- Please install it")
 
