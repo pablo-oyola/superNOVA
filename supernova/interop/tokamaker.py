@@ -11,6 +11,8 @@ import xarray as xr
 from pathlib import Path
 from typing import Union
 from scipy.interpolate import InterpolatedUnivariateSpline, LinearNDInterpolator
+from scipy.spatial import cKDTree
+from matplotlib.path import Path as MPath
 
 # This will take care of the unies.
 import unyt
@@ -23,7 +25,7 @@ from unyt.dimensions import length as u_length, \
                             current_mks as u_current
 from unyt import accepts
 
-from ..equilibrium import superEquilibrium
+from pycocos import Equilibrium
 
 
 class TokamakerEquilibrium:
@@ -113,8 +115,9 @@ class TokamakerEquilibrium:
         self.mygs   = TokaMaker(oft_env)
 
     @accepts(dx=u_length)
-    def solve(self, dx: unyt.unyt_quantity, order: int=3, npsi_intrp: int=100,
-              n_max_iter: int=40, tol: float=1e-6):
+    def solve(self, dx: unyt.unyt_quantity, 
+              order: int=3, npsi_intrp: int=100,
+              n_max_iter: int=40, tol: float=1e-6) -> Equilibrium:
         """
         Using the Tokamaker to refine the equilibrium into a given resolution.
         """
@@ -196,7 +199,87 @@ class TokamakerEquilibrium:
         self.mygs.settings.nl_tol = tol # Nonlinear tolerance for the solution.
         self.mygs.update_settings()
         sol = self.mygs.solve()
-        return sol
+
+        # After solving we return the Equilibrium object.
+        # return self.get_Equilibrium()
+
+    def get_Equilibrium(self, nr: int=256, nz: int=257, pad: float=0.05) -> Equilibrium:
+        """
+        Build the Equilibrium object so things like the coordinates
+        and the superNOVA code workflow fit right in.
+
+        The R-z grid covers the LCFS plus `pad` metres on every side. TokaMaker's
+        mesh ends at the LCFS and its field evaluators return stale values
+        outside it, so there psi and B are continued by a first-order Taylor
+        step from the nearest point of the mesh boundary.
+        """
+
+        # Let's check if there is already a solution.
+        if self.mygs.o_point[0] <= 0.0:
+            raise ValueError("The Tokamaker solution has not been solved yet. Please call the `solve` method first.")
+        # Getting the internal interpolators for the flux and magnetic field.
+        psi_intrp = self.mygs.get_field_eval('psi')
+        dpsi_intrp = self.mygs.get_field_eval('dPSI')
+        B_intrp = self.mygs.get_field_eval('B')
+
+        # Grid padded beyond the LCFS, so the boundary is strictly inside it.
+        Rl = self.Rlcfs.to('m').v
+        Zl = self.Zlcfs.to('m').v
+        R = np.linspace(Rl.min() - pad, Rl.max() + pad, nr)
+        Z = np.linspace(Zl.min() - pad, Zl.max() + pad, nz)
+        RR, ZZ = np.meshgrid(R, Z, indexing='ij')
+        pts = np.c_[RR.ravel(), ZZ.ravel()]
+
+        # TokaMaker's own mesh boundary, resampled every 1 mm.
+        wall = self.mygs.lim_contour
+        s_wall = np.r_[0.0, np.cumsum(np.hypot(*np.diff(wall, axis=0).T))]
+        s = np.linspace(0.0, s_wall[-1], int(s_wall[-1] / 1e-3))
+        bnd = np.c_[np.interp(s, s_wall, wall[:, 0]), np.interp(s, s_wall, wall[:, 1])]
+
+        inside = MPath(wall).contains_points(pts)
+        psi_tm = np.empty(len(pts))
+        B = np.empty((len(pts), 3)) # [BR, Bphi, Bz]
+        for k in np.flatnonzero(inside):
+            psi_tm[k] = psi_intrp.eval(pts[k])[0]
+            B[k] = B_intrp.eval(pts[k])
+
+        # Outside the mesh, eval() returns stale values: continue psi linearly
+        # from the nearest boundary point, nudged 1 micron towards the axis.
+        out = np.flatnonzero(~inside)
+        _, nb = cKDTree(bnd).query(pts[out])
+        xb = bnd[nb]
+        to_ax = np.asarray(self.mygs.o_point) - xb
+        xb = xb + 1e-6 * to_ax / np.linalg.norm(to_ax, axis=1)[:, None]
+        for n, k in enumerate(out):
+            g = dpsi_intrp.eval(xb[n])
+            r, z = pts[k]
+            psi_tm[k] = psi_intrp.eval(xb[n])[0] + g[0] * (r - xb[n, 0]) + g[1] * (z - xb[n, 1])
+            B[k] = [-g[1] / r, B_intrp.eval(xb[n])[1] * xb[n, 0] / r, g[0] / r]
+
+        # We need to transform the psi into the COCOS 1 convention
+        # to ensure the internals of Equilibrium work consistently:
+        # psi_edge on the LCFS, increasing outwards.
+        psi = self.psi_edge - psi_tm.reshape(RR.shape)
+        B = B.reshape(RR.shape + (3,))
+
+        # Getting the magnetic axis (copied: o_point is a view on Fortran memory).
+        Raxis, zaxis = (float(v) for v in self.mygs.o_point)
+
+        # We evaluate the flux at the axis to ensure consistency.
+        psi_ax = self.psi_edge - float(psi_intrp.eval((Raxis, zaxis))[0])
+
+        return Equilibrium(rgrid=R, zgrid=Z,
+                           br=B[:, :, 0], bphi=B[:, :, 1], bz=B[:, :, 2],
+                           psi=psi,
+                           psi_edge=self.psi_edge,
+                           psi_ax=psi_ax,
+                           flux_normalization='Wb/rad',
+                           phiclockwise=False,
+                           Raxis=Raxis, zaxis=zaxis,
+                           R_boundary=Rl,
+                           z_boundary=Zl)
+
+
 
     def plot_solution(self):
         """
