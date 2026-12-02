@@ -15,9 +15,3 @@ except ImportError:
     prange = range
 else:
     from numba import njit, prange
-
-try:
-    import cupy as cp
-    CUPY_AVAILABLE = True
-except ImportError:
-    CUPY_AVAILABLE = False
