@@ -17,12 +17,15 @@ dependencies = [
     "unyt>=3.0",
     "numba>=0.59",
     "xarray>=2024.1",
+    # xarray's backend for engine="netcdf4", which supernova.app (the CLI) and
+    # the GUI's .nc export request by name.  1.6 is xarray's own minimum for it;
+    # DESC caps it at 1.7.5, which this bound leaves room for.
+    "netCDF4>=1.6",
     "matplotlib>=3.7",       # imported at module level by continuum, isotopes, radial
     "tqdm>=4.60",
     "findiff>=0.10",
-    # pyCOCOS is not on PyPI: the PyPI project called 'pycocos' is an unrelated
-    # package, so this must stay a direct git reference pinned to a commit.
-    "pycocos @ git+https://github.com/pablo-oyola/pyCOCOS.git@d4eb8cc19e6dd4976dba92db13b3c1ed86d40ba7",
+    # pyCOCOS is not on PyPI yet, so fix it using the commit hash: v0.2.0.
+    "pycocos @ git+https://github.com/pablo-oyola/pyCOCOS.git@be6c9b2f8f9b8e39bf181747fee38fb364618c20",
 ]
 dynamic = ["version"]
 
@@ -39,7 +42,7 @@ desc = ["desc-opt>=0.17.3,<0.18"]
 # Equilibrium refinement. OpenFUSIONToolkit is not on PyPI and must be
 # installed separately; supernova.refine raises a pointed ImportError if it
 # is missing. The solver itself never imports it.
-tokamaker = ["freeqdsk<0.4.0"]
+tokamaker = ["OpenFUSIONToolkit>=26.6"]
 dev = ["pytest>=8"]
 gui = ["pyside6-essentials", "matplotlib", "h5netcdf"]
 # The Sphinx site (docs/, deployed by .github/workflows/docs.yml).

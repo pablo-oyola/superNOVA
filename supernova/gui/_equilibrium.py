@@ -8,14 +8,19 @@ underlying :class:`~supernova.equilibrium.superEquilibrium` is carried along
 for the solver tab, which uses it on the same worker thread, so the two never
 touch it at once.
 
-Sources are a registry (``_LOADERS``), so another input -- TRANSP, say -- is a
-loader plus a page of controls, not a change to the drawing code.
+Sources are a registry (``_LOADERS``): each is a loader plus a page of
+controls, not a change to the drawing code. A TRANSP run is one time slice of
+its CDF, re-solved by TokaMaker through
+:class:`~supernova.interop.transp.TranspWrapper`; the superEquilibrium that
+wrapper builds is the one every tab then uses. It needs OpenFUSIONToolkit,
+so without it the source is offered but cannot be chosen.
 """
 
 from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass, field
+import importlib.util
 from pathlib import Path
 import time
 
@@ -24,10 +29,28 @@ import numpy as np
 from supernova.gui._session import JsonState
 from supernova.gui._state import COORDINATES
 
-SOURCES = ("eqdsk", "itpa")
+SOURCES = ("eqdsk", "itpa", "transp")
 SPECIES = ("H", "D", "T", "He3", "He4")
-SOURCE_LABELS = {"eqdsk": "g-EQDSK file", "itpa": "ITPA TAE benchmark (analytic)"}
+SOURCE_LABELS = {"eqdsk": "g-EQDSK file", "itpa": "ITPA TAE benchmark (analytic)",
+                 "transp": "TRANSP run (re-solved with TokaMaker)"}
 PROFILE_AXES = ("psi_n", "rho_pol")
+TOKAMAKER_MISSING = (
+    "TRANSP equilibria are re-solved with TokaMaker, and OpenFUSIONToolkit is "
+    "not importable from this Python. Install it with: "
+    "pip install 'supernova[tokamaker]'")
+
+
+def tokamaker_available() -> bool:
+    """Whether OpenFUSIONToolkit, and so TokaMaker, can be imported here."""
+    return importlib.util.find_spec("OpenFUSIONToolkit") is not None
+
+
+def transp_time_axis(path) -> np.ndarray:
+    """The profile times (TIME3) of a TRANSP CDF, in seconds; a fraction of a second."""
+    import xarray as xr
+
+    with xr.open_dataset(str(path), decode_times=False) as data:
+        return np.asarray(data["TIME3"].values, dtype=float)
 
 # A geometry-only load needs some density: superEquilibrium normalises by its
 # on-axis value. This one is flagged everywhere it could mislead -- above all
@@ -143,6 +166,15 @@ class EquilibriumState(JsonState):
     itpa_ntheta: int = 256
     itpa_m_max: int = 20
 
+    # TRANSP: one time slice, re-solved by TokaMaker; the Boozer domain,
+    # resolution and m_max above apply to it as well
+    transp_file: str = ""
+    transp_time: float = 0.0          # s; the nearest slice in the file is used
+    transp_dx_cm: float = 1.0         # TokaMaker mesh size
+    transp_max_iterations: int = 40
+    transp_tol: float = 1.0e-6
+    transp_warm_start: bool = True    # start from TRANSP's flux surfaces
+
     # view
     surface_psi_n: float = 0.5
     surface_quantities: list = field(default_factory=lambda: [
@@ -193,12 +225,23 @@ class EquilibriumState(JsonState):
             if self.density_interpolate_in not in COORDINATES:
                 problems.append(
                     f"Density interpolation must run in one of {', '.join(COORDINATES)}.")
-            if not 0.0 <= self.boozer_min < self.boozer_max <= 1.0:
-                problems.append("Boozer domain must satisfy 0 <= min < max <= 1.")
-            if self.boozer_npsi < 16 or self.boozer_ntheta < 16:
-                problems.append("Boozer resolution must be at least 16 x 16.")
-            if self.m_max < 1:
-                problems.append("The equilibrium needs at least one poloidal harmonic.")
+            problems.extend(self._boozer_problems())
+        elif self.source == "transp":
+            if not tokamaker_available():
+                problems.append(TOKAMAKER_MISSING)
+            if not self.transp_file:
+                problems.append("Choose a TRANSP output file (.CDF).")
+            elif not Path(self.transp_file).is_file():
+                problems.append(f"TRANSP file not found: {self.transp_file}")
+            if not np.isfinite(self.transp_time):
+                problems.append("The TRANSP time must be a number.")
+            if not self.transp_dx_cm > 0.0:
+                problems.append("The TokaMaker mesh size must be positive.")
+            if self.transp_max_iterations < 1:
+                problems.append("TokaMaker needs at least one iteration.")
+            if not self.transp_tol > 0.0:
+                problems.append("The TokaMaker tolerance must be positive.")
+            problems.extend(self._boozer_problems())
         else:
             if self.itpa_aminor <= 0.0:
                 problems.append("The minor radius must be positive.")
@@ -217,6 +260,17 @@ class EquilibriumState(JsonState):
             if self.itpa_m_max < 1:
                 problems.append("The equilibrium needs at least one poloidal harmonic.")
         problems.extend(self.view_problems())
+        return problems
+
+    def _boozer_problems(self) -> list[str]:
+        """The Boozer grid's checks, shared by the eqdsk and TRANSP sources."""
+        problems = []
+        if not 0.0 <= self.boozer_min < self.boozer_max <= 1.0:
+            problems.append("Boozer domain must satisfy 0 <= min < max <= 1.")
+        if self.boozer_npsi < 16 or self.boozer_ntheta < 16:
+            problems.append("Boozer resolution must be at least 16 x 16.")
+        if self.m_max < 1:
+            problems.append("The equilibrium needs at least one poloidal harmonic.")
         return problems
 
     def view_problems(self) -> list[str]:
@@ -256,6 +310,11 @@ class EquilibriumState(JsonState):
             return ("itpa", self.itpa_aminor, self.itpa_rmajor, self.itpa_b0,
                     self.itpa_q0, self.itpa_qedge, self.itpa_bt_sign,
                     self.itpa_ns, self.itpa_ntheta, self.itpa_m_max)
+        if self.source == "transp":
+            return ("transp", self.transp_file, self.transp_time, self.transp_dx_cm,
+                    self.transp_max_iterations, self.transp_tol,
+                    self.transp_warm_start, self.boozer_min, self.boozer_max,
+                    self.boozer_npsi, self.boozer_ntheta, self.m_max)
         return ("eqdsk", self.eqdsk, self.cocos_in, self.density_file,
                 self.density_uniform_m3, self.density_units, self.density_x,
                 self.density_interpolate_in, self.boozer_min, self.boozer_max,
@@ -280,6 +339,9 @@ class EquilibriumState(JsonState):
     def refinement_problems(self) -> list[str]:
         """Why a TokaMaker re-solve of this state cannot start."""
         problems = []
+        if self.source == "transp":
+            problems.append("A TRANSP slice is already re-solved by TokaMaker as it loads.")
+            return problems
         if self.source != "eqdsk":
             problems.append("TokaMaker re-solves an eqdsk; the ITPA case is analytic.")
             return problems
@@ -370,6 +432,7 @@ class EquilibriumView:
     handle: int | None = None         # the compute process's name for ``equilibrium``
     species: str = "D"                # the ions every tab uses with this equilibrium
     key: tuple = ()                   # the state's equilibrium_key it was loaded from
+    reference_label: str = "file"     # whose q ``file_q`` is: the eqdsk's, or TRANSP's
 
     @property
     def theta_closes(self) -> bool:
@@ -585,13 +648,62 @@ def _load_itpa(state: EquilibriumState, progress):
                          "density_is_placeholder": False}
 
 
-_LOADERS = {"eqdsk": _load_eqdsk, "itpa": _load_itpa}
+def _load_transp(state: EquilibriumState, progress):
+    """One TRANSP time slice, re-solved by TokaMaker, as TranspWrapper builds it."""
+    import unyt
+
+    from supernova.interop.transp import TranspWrapper
+
+    if progress:
+        progress("Reading the TRANSP file...")
+    wrapper = TranspWrapper(state.transp_file)
+    data = wrapper.data
+    t = float(data.TIME3.sel(TIME3=float(state.transp_time), method="nearest"))
+
+    if progress:
+        progress(f"Re-solving t = {t:.4f} s with TokaMaker (dx = "
+                 f"{state.transp_dx_cm:g} cm), then Boozer coordinates on "
+                 f"{state.boozer_npsi} x {state.boozer_ntheta} (the slow step)...")
+    equilibrium = wrapper.refine(
+        times=[float(state.transp_time)], dx=float(state.transp_dx_cm) * unyt.cm,
+        n_max_iter=int(state.transp_max_iterations), tol=float(state.transp_tol),
+        warm_start=bool(state.transp_warm_start), build_supernova_equilibrium=True,
+        m_max=int(state.m_max),
+        rhodomain_boozer=(float(state.boozer_min), float(state.boozer_max)),
+        res_boozer=(int(state.boozer_npsi), int(state.boozer_ntheta)),
+    )[0]
+
+    # TRANSP's own q, on its flux grid, to compare the re-solve against
+    plflx = np.asarray(data.PLFLX.sel(TIME3=t).values, dtype=float)
+    q = np.abs(np.asarray(data.Q.sel(TIME3=t).values, dtype=float))
+    wall = np.column_stack((wrapper.Rwall.to("m").v, wrapper.zwall.to("m").v))
+    return equilibrium, {
+        "title": f"{Path(state.transp_file).name} at {t:.4f} s",
+        "density_is_placeholder": False,
+        "reference_q": (plflx / plflx[-1], q),
+        "reference_label": "TRANSP",
+        "limiter": wall if len(wall) > 2 else None,
+        "ip": float(data.PCUR.sel(TIME=t, method="nearest")),
+        "extra_summary": {"transp_time_s": t, "tokamaker_dx_cm": float(state.transp_dx_cm)},
+    }
+
+
+_LOADERS = {"eqdsk": _load_eqdsk, "itpa": _load_itpa, "transp": _load_transp}
 
 
 def build_view(equilibrium, *, source: str, title: str,
                density_is_placeholder: bool, load_seconds: float,
-               inputs: dict | None = None) -> EquilibriumView:
-    """Copy what the tab draws out of a loaded equilibrium."""
+               inputs: dict | None = None, reference_q: tuple | None = None,
+               reference_label: str = "file", limiter: np.ndarray | None = None,
+               ip: float | None = None,
+               extra_summary: dict | None = None) -> EquilibriumView:
+    """Copy what the tab draws out of a loaded equilibrium.
+
+    An eqdsk and a TRANSP slice both carry a pyCOCOS equilibrium, read the
+    same way. ``reference_q``, ``limiter`` and ``ip`` replace what would be
+    read from an eqdsk -- for TRANSP, which has its own -- and
+    ``extra_summary`` is added to the summary as it is.
+    """
     magspace = equilibrium.magspace
     psi_n = np.asarray(
         magspace.coords["psi_physical_norm"].values
@@ -628,10 +740,9 @@ def build_view(equilibrium, *, source: str, title: str,
     flux_span = _physical_flux_span(equilibrium)
     profiles.update(_derived_profiles(profiles, fields, theta, psi_n, flux_span))
 
-    file_q = boundary = limiter = flux_map = None
+    file_q = boundary = flux_map = None
     axis = (float(equilibrium.Rmajor), 0.0)
-    ip = None
-    if source == "eqdsk":
+    if source in ("eqdsk", "transp"):
         equ = equilibrium.equ
         gs = equ.gs_profs
         file_q = (np.asarray(gs["rhop"].values, float) ** 2,
@@ -640,21 +751,25 @@ def build_view(equilibrium, *, source: str, title: str,
                                     np.asarray(equ.boundary["z"].values, float)))
         axis = (float(equ.geometry["R_axis"]), float(equ.geometry["z_axis"]))
         gdata = getattr(equ, "_gdata", {}) or {}
-        if int(gdata.get("nlim", 0) or 0) > 2:
+        if limiter is None and int(gdata.get("nlim", 0) or 0) > 2:
             limiter = np.column_stack((np.asarray(gdata["rlim"], float),
                                        np.asarray(gdata["zlim"], float)))
-        if "Ip" in gdata:
+        if ip is None and "Ip" in gdata:
             ip = float(gdata["Ip"])
         flux_map = _flux_map(equilibrium, boundary)
     else:
         boundary = np.column_stack((R[-1], Z[-1]))
+    if reference_q is not None:
+        file_q = (np.asarray(reference_q[0], float), np.asarray(reference_q[1], float))
 
     summary = _summary(equilibrium, profiles, psi_n, file_q, ip, orientation,
                        density_is_placeholder, theta)
+    summary.update(extra_summary or {})
     return EquilibriumView(profiles=profiles, file_q=file_q, boundary=boundary,
                            axis=axis, limiter=limiter, flux_map=flux_map,
                            summary=summary, load_seconds=float(load_seconds),
-                           inputs=dict(inputs or {}), **view_kwargs)
+                           inputs=dict(inputs or {}),
+                           reference_label=reference_label, **view_kwargs)
 
 
 def _surface_array(data) -> np.ndarray:

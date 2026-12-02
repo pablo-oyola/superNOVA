@@ -4,10 +4,6 @@ Local implementation of the equilibrium solver.
 This will extend functionalities to the Equilibrium/EQDSK class
 of the pyCOCOS library to make it more usable in the context of
 the superNOVA code.
-
-@TODO: some kind of the equilibrium processing would be appreciated, 
-like "resolving" the equilibrium on the magnetic coordinates (maybe DESC 
-would usable?).
 """
 
 import numpy as np
@@ -418,7 +414,7 @@ class superEquilibrium:
         self.eta: Profile = resistivity
 
 
-        # We validate the inputs:.
+        # We validate the inputs:
         # We assume for the moment only m=0 and n=0 are allowed:
         # Let's raise some temporal errors if the profiles have toroidal
         # or poloidal modes different from 0.

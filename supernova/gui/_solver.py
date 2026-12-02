@@ -674,7 +674,7 @@ class SolverModel:
             if progress:
                 progress("Building the continuum operators for this equilibrium...")
             self._continuum = superContinuum(equilibrium, gamma_s=float(state.gamma_s),
-                                             species=state.species, dense=True)
+                                             species=state.species)
             self._continuum_key = key
             self._equilibrium = equilibrium
         return self._continuum

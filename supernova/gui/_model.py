@@ -168,7 +168,7 @@ class ContinuumModel:
             if progress:
                 progress("Building the continuum operators...")
             continuum = superContinuum(equilibrium, gamma_s=float(state.gamma_s),
-                                       species=state.species, dense=True)
+                                       species=state.species)
             self.case = Case(equilibrium, continuum,
                              metadata={"gamma_s": float(state.gamma_s),
                                        "species": state.species})
