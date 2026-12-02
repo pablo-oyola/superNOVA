@@ -166,8 +166,9 @@ class superContinuum:
 
         Returns
         -------
-        frequencies: np.ndarray
-            The computed continuum frequencies at the specified psi values.
+        omega2: np.ndarray
+            Squared of the eigenfrequencies of the continuum spectrum at the given 
+            psi values.
         eigvecs: Optional[np.ndarray]
             The corresponding eigenvectors if return_eigvecs is True, otherwise None.
         """
