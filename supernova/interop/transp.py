@@ -82,7 +82,9 @@ class TranspWrapper:
                tol: float = 1e-6, 
                warm_start: bool = True,
                build_supernova_equilibrium: bool = True,
-               m_max: int = 128) -> EquilibriumType:
+               m_max: int = 128,
+               rhodomain_boozer: tuple[float, float] = None,
+               res_boozer: tuple[int, int] = None) -> EquilibriumType:
         """
         Will run the refinement of the equilibrium for all the times specified.
 
@@ -103,6 +105,12 @@ class TranspWrapper:
             Whether to build the superNOVA superEquilibrium object.
         m_max : int
             The maximum number of poloidal modes to use for the superEquilibrium.
+        rhodomain_boozer : (float, float), optional
+            rho_pol range of the Boozer domain, passed to superEquilibrium.
+            Default (0.005, 0.995), superEquilibrium's own.
+        res_boozer : (int, int), optional
+            Radial and poloidal points of the Boozer grid, passed to
+            superEquilibrium. Default: superEquilibrium's own.
         """
         # Checking the inputs.
         if dx.v <= 0.0:
@@ -154,6 +162,14 @@ class TranspWrapper:
             intrp = InterpolatedUnivariateSpline(xpres[i], pressures[i].to('Pa').v)
             pres[i] = intrp(xb[i])
         pres = pres * unyt.Pa
+
+        # The density is also on the cell centres (X): moved to XB as well,
+        # where PLFLX, and so rhopol below, are defined.
+        dens = np.zeros((ntimes, xb.shape[1]))
+        for i in range(ntimes):
+            intrp = InterpolatedUnivariateSpline(xpres[i], densities[i].to('m**-3').v)
+            dens[i] = intrp(xb[i])
+        densities = dens * unyt.m**-3
 
         # Let's read the flux surfaces from TRANSP (moments in cm).
         rcos = {m: self.data[f'RMC{m:02d}'].sel(TIME3=unique_times, method='nearest') for m in range(99)
@@ -265,21 +281,29 @@ class TranspWrapper:
                 psipol = plflx[i] / psi_edge[i]
                 rhopol = np.sqrt(psipol)
 
-                common_rhopol = np.linspace(0.0, 1.0, 1024)
-                idens = InterpolatedUnivariateSpline(rhopol, idens)(common_rhopol)
-                ipres = InterpolatedUnivariateSpline(rhopol, ipres)(common_rhopol)
+                # superEquilibrium reads a profile's x as its active flux
+                # coordinate, which spans the Boozer domain [a, b] in rhopol:
+                # psi_N = a**2 + x * (b**2 - a**2). So the profiles are sampled
+                # at the rhopol each x stands for.
+                a, b = rhodomain_boozer if rhodomain_boozer is not None else (0.005, 0.995)
+                x_active = np.linspace(0.0, 1.0, 1024)
+                rho_active = np.sqrt(a**2 + x_active * (b**2 - a**2))
+                idens = InterpolatedUnivariateSpline(rhopol, idens)(rho_active)
+                ipres = InterpolatedUnivariateSpline(rhopol, ipres)(rho_active)
 
                 # WE now fill the Profile objects.
-                idens = Profile(x=common_rhopol, F_nm=idens[:, None, None],
-                                attrs={'units': 'm**-3', 
-                                       'quantity': 'density', 
-                                       'source': 'TRANSP file {self.path}'})
-                ipres = Profile(x=common_rhopol, F_nm=ipres[:, None, None],
-                                attrs={'units': 'Pa', 
-                                       'quantity': 'pressure', 
-                                       'source': 'TRANSP file {self.path}'})
+                idens = Profile(x=x_active, F_nm=idens[:, None, None],
+                                attrs={'units': 'm**-3',
+                                       'quantity': 'density',
+                                       'source': f'TRANSP file {self.path}'})
+                ipres = Profile(x=x_active, F_nm=ipres[:, None, None],
+                                attrs={'units': 'Pa',
+                                       'quantity': 'pressure',
+                                       'source': f'TRANSP file {self.path}'})
                 iequ = superEquilibrium(equ=equ, density=idens, pressure=ipres,
-                                        m_max=m_max)
+                                        m_max=m_max,
+                                        rhodomain_boozer=rhodomain_boozer,
+                                        res_boozer=res_boozer)
 
                 equ = iequ  # We replace the equ with the superEquilibrium object.
                 
