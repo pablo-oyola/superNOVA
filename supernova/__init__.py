@@ -1,6 +1,6 @@
 """superNOVA: ideal-MHD stability of tokamak equilibria."""
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 import pycocos
 
