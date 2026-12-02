@@ -46,6 +46,25 @@ The *Equilibrium* box chooses the source:
 : The fields hold the published configuration: a, R0, B0, q0, q edge, the
   sign of B_phi, the resolution and m_max.
 
+**TRANSP run (re-solved with TokaMaker)**
+: One time slice of a TRANSP output `.CDF`. TokaMaker re-solves it as a
+  fixed-boundary equilibrium from TRANSP's boundary, pressure (`PMHD_IN`),
+  g = R B_phi and I_p, through {py:class}`~supernova.interop.transp.TranspWrapper`.
+  The density is TRANSP's `NE`. The form takes:
+  - the file, and the *time [s]*: the nearest TRANSP slice is loaded, and the
+    form shows the file's range and which slice that is;
+  - TokaMaker's *mesh dx [cm]*, iterations, tolerance and *warm start*
+    (start from TRANSP's flux surfaces);
+  - the same *Boozer rho_pol*, *surfaces x angles* and *equilibrium m_max*
+    as an eqdsk.
+
+  The re-solve is part of the load and runs in the compute process: about
+  15 s for a DIII-D slice at 128 x 128, up to a minute at production
+  resolution. TokaMaker's thread count is `OFT_NTHREADS` (default 2), read
+  once per session. The *Profiles* page draws TRANSP's own q against the
+  Boozer q of the re-solved equilibrium. This source needs OpenFUSIONToolkit;
+  without it the entry is greyed out and says so.
+
 *ion species* applies to every tab. Changing it does not reload, because
 the geometry does not depend on it. **Load equilibrium** runs the Boozer
 transform. That takes tens of seconds for an eqdsk at production
@@ -61,7 +80,7 @@ The pages show what the solver will see:
   The surface is set by the *Flux surface* slider, and *divide each by its
   mean over Theta* compares shapes.
 
-**Re-solve with TokaMaker** runs the fixed-boundary refinement of
+**Re-solve with TokaMaker** (eqdsk only) runs the fixed-boundary refinement of
 [Equilibria](equilibria.md) as a separate process, when OpenFUSIONToolkit is
 installed. It streams its output into the *TokaMaker log* page and loads the
 refined file when it finishes, keeping the previous profiles on the plots

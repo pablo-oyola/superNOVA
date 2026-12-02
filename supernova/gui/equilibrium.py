@@ -12,6 +12,13 @@ the geometry-derived Boozer q. It runs as a separate process, streams its
 output into the log page, and the refined file is loaded when it finishes,
 with the previous profiles kept on the plots for comparison.
 
+A TRANSP run is loaded one time slice at a time: TokaMaker re-solves it from
+TRANSP's boundary, pressure, g and current, in the compute process, as part of
+the load, and the superEquilibrium that
+:class:`~supernova.interop.transp.TranspWrapper` builds from it -- with
+TRANSP's density -- is what the other tabs get. Without OpenFUSIONToolkit the
+source is listed, greyed out, saying why.
+
 Every load is passed on (``equilibriumChanged``) for the other tabs to take
 over. A load that follows a re-solve is passed on only if "pass it on" was
 ticked when the re-solve finished; otherwise the other tabs keep what they
@@ -25,7 +32,6 @@ EquilibriumView` that comes back.
 from __future__ import annotations
 
 import dataclasses
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -44,9 +50,12 @@ from supernova.gui._equilibrium import (
     SURFACE_GROUPS,
     SURFACE_LABELS,
     SURFACE_NAMES,
+    TOKAMAKER_MISSING,
     EquilibriumState,
     same_equilibrium,
     EquilibriumView,
+    tokamaker_available,
+    transp_time_axis,
 )
 from supernova.gui._qt import (
     ERROR,
@@ -71,10 +80,6 @@ SELECTED_COLOUR = "#A33636"
 BEFORE_COLOUR = "#78879D"
 REDRAW_MS = 60
 PAGES = ("Shape", "Profiles", "Surface", "TokaMaker log")
-
-
-def tokamaker_available() -> bool:
-    return importlib.util.find_spec("OpenFUSIONToolkit") is not None
 
 
 class EquilibriumWindow(QtWidgets.QMainWindow):
@@ -106,11 +111,13 @@ class EquilibriumWindow(QtWidgets.QMainWindow):
         self._process: QtCore.QProcess | None = None
         self._process_output = ""
         self._spec_path: str | None = None
+        self._transp_times: np.ndarray | None = None   # TIME3 of the TRANSP file shown
         self._profile_axes = []
         self.shape_axes = None
 
         self._build_ui()
         self._write_state_to_widgets()
+        self._read_transp_times()
         self._sync_source_page()
         self._draw_all()
         if not self.state.validate():
@@ -158,7 +165,7 @@ class EquilibriumWindow(QtWidgets.QMainWindow):
 
         self._build_toolbar()
         self.status = self.statusBar()
-        self.status.showMessage("Choose an eqdsk or the ITPA case, then Load.")
+        self.status.showMessage("Choose an eqdsk, a TRANSP run or the ITPA case, then Load.")
 
         self.shape_canvas.mpl_connect("button_press_event", self._on_shape_click)
         self.profile_canvas.mpl_connect("button_press_event", self._on_profile_click)
@@ -196,12 +203,23 @@ class EquilibriumWindow(QtWidgets.QMainWindow):
         self.source_combo = QtWidgets.QComboBox()
         for key in SOURCES:
             self.source_combo.addItem(SOURCE_LABELS[key], key)
+        if not tokamaker_available():
+            # listed, so it is clear the option exists, but it cannot be chosen
+            index = self.source_combo.findData("transp")
+            self.source_combo.model().item(index).setEnabled(False)
+            self.source_combo.setItemText(
+                index, SOURCE_LABELS["transp"] + " - needs TokaMaker, not installed")
+            self.source_combo.setItemData(index, TOKAMAKER_MISSING, QtCore.Qt.ToolTipRole)
         layout.addWidget(self.source_combo)
 
+        # one page per source, in the order of SOURCES
         self.source_stack = QtWidgets.QStackedWidget()
         self.source_stack.addWidget(self._eqdsk_page())
         self.source_stack.addWidget(self._itpa_page())
+        self.source_stack.addWidget(self._transp_page())
         layout.addWidget(self.source_stack)
+        self.boozer_panel = self._boozer_panel()
+        layout.addWidget(self.boozer_panel)
 
         species_row = QtWidgets.QHBoxLayout()
         species_row.addWidget(QtWidgets.QLabel("ion species"))
@@ -269,42 +287,112 @@ class EquilibriumWindow(QtWidgets.QMainWindow):
         grid.addWidget(QtWidgets.QLabel("units"), 4, 0)
         grid.addWidget(self.density_units, 4, 1, 1, 3)
 
+        self.density_uniform = SciEdit(0.0, minimum=0.0, tooltip=(
+            "A constant density in m^-3, used when no file is given -- the "
+            "ITPA benchmark's 2e19, say. 0 leaves the flagged placeholder."))
+        grid.addWidget(QtWidgets.QLabel("or uniform [m^-3]"), 5, 0)
+        grid.addWidget(self.density_uniform, 5, 1, 1, 3)
+
+        for widget in (self.eqdsk_edit, self.cocos_spin, self.density_edit,
+                       self.density_uniform,
+                       self.density_x, self.density_interp, self.density_units):
+            self._connect(widget, self._on_input_edit)
+        return page
+
+    def _boozer_panel(self) -> QtWidgets.QWidget:
+        """The Boozer grid, shared by the eqdsk and TRANSP sources."""
+        panel = QtWidgets.QWidget()
+        grid = QtWidgets.QGridLayout(panel)
+        grid.setContentsMargins(0, 0, 0, 0)
+
         self.boozer_min = double_spin(0.0, 0.999, 0.005, 3, 0.001, tooltip=(
             "Inner edge of the Boozer domain, in rho_pol."))
         self.boozer_max = double_spin(0.001, 1.0, 0.995, 3, 0.001, tooltip=(
             "Outer edge of the Boozer domain, in rho_pol. The separatrix itself "
             "has no straight-field-line angle."))
-        grid.addWidget(QtWidgets.QLabel("Boozer rho_pol"), 5, 0)
-        grid.addWidget(self.boozer_min, 5, 1)
-        grid.addWidget(self.boozer_max, 5, 2, 1, 2)
+        grid.addWidget(QtWidgets.QLabel("Boozer rho_pol"), 0, 0)
+        grid.addWidget(self.boozer_min, 0, 1)
+        grid.addWidget(self.boozer_max, 0, 2, 1, 2)
 
         self.boozer_npsi = int_spin(16, 4096, 511, 32, tooltip=(
             "Surfaces in the Boozer grid. 511 x 512 is the production default; "
             "128 x 128 loads several times faster for a first look."))
         self.boozer_ntheta = int_spin(16, 4096, 512, 32, tooltip="Poloidal points.")
-        grid.addWidget(QtWidgets.QLabel("surfaces x angles"), 6, 0)
-        grid.addWidget(self.boozer_npsi, 6, 1)
-        grid.addWidget(self.boozer_ntheta, 6, 2, 1, 2)
-
-        self.density_uniform = SciEdit(0.0, minimum=0.0, tooltip=(
-            "A constant density in m^-3, used when no file is given -- the "
-            "ITPA benchmark's 2e19, say. 0 leaves the flagged placeholder."))
-        grid.addWidget(QtWidgets.QLabel("or uniform [m^-3]"), 8, 0)
-        grid.addWidget(self.density_uniform, 8, 1, 1, 3)
+        grid.addWidget(QtWidgets.QLabel("surfaces x angles"), 1, 0)
+        grid.addWidget(self.boozer_npsi, 1, 1)
+        grid.addWidget(self.boozer_ntheta, 1, 2, 1, 2)
 
         self.m_max_spin = int_spin(1, 1024, 128, tooltip=(
             "Poloidal harmonics kept when equilibrium quantities are Fourier "
             "decomposed for the operators. Must cover the span of the solver's "
             "harmonic band."))
-        grid.addWidget(QtWidgets.QLabel("equilibrium m_max"), 7, 0)
-        grid.addWidget(self.m_max_spin, 7, 1)
+        grid.addWidget(QtWidgets.QLabel("equilibrium m_max"), 2, 0)
+        grid.addWidget(self.m_max_spin, 2, 1)
 
-        for widget in (self.eqdsk_edit, self.cocos_spin, self.density_edit,
-                       self.density_uniform,
-                       self.density_x, self.density_interp, self.density_units,
-                       self.boozer_min, self.boozer_max, self.boozer_npsi,
+        for widget in (self.boozer_min, self.boozer_max, self.boozer_npsi,
                        self.boozer_ntheta, self.m_max_spin):
             self._connect(widget, self._on_input_edit)
+        return panel
+
+    def _transp_page(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        grid = QtWidgets.QGridLayout(page)
+        grid.setContentsMargins(0, 0, 0, 0)
+
+        self.transp_missing = QtWidgets.QLabel(
+            f"<span style='color:{ERROR}'>{_escape(TOKAMAKER_MISSING)}</span>")
+        self.transp_missing.setWordWrap(True)
+        self.transp_missing.setVisible(not tokamaker_available())
+        grid.addWidget(self.transp_missing, 0, 0, 1, 4)
+
+        self.transp_edit = QtWidgets.QLineEdit()
+        self.transp_edit.setPlaceholderText("path to a TRANSP output .CDF")
+        browse = QtWidgets.QPushButton("Browse...")
+        browse.clicked.connect(self._browse_transp)
+        grid.addWidget(self.transp_edit, 1, 0, 1, 3)
+        grid.addWidget(browse, 1, 3)
+
+        self.transp_time = double_spin(-1.0e4, 1.0e4, 0.0, 4, 0.01, tooltip=(
+            "Time of the slice to load [s]; the nearest TRANSP profile time "
+            "(TIME3) is used."))
+        grid.addWidget(QtWidgets.QLabel("time [s]"), 2, 0)
+        grid.addWidget(self.transp_time, 2, 1)
+        self.transp_times_label = QtWidgets.QLabel("")
+        self.transp_times_label.setWordWrap(True)
+        self.transp_times_label.setStyleSheet(f"color: {MUTED};")
+        grid.addWidget(self.transp_times_label, 3, 0, 1, 4)
+
+        self.transp_dx = double_spin(0.05, 50.0, 1.0, 2, 0.1, tooltip=(
+            "TokaMaker mesh size inside the TRANSP boundary [cm]."))
+        self.transp_iterations = int_spin(1, 1000, 40, tooltip=(
+            "TokaMaker's nonlinear (Picard) iterations per solve."))
+        grid.addWidget(QtWidgets.QLabel("mesh dx [cm] / its."), 4, 0)
+        grid.addWidget(self.transp_dx, 4, 1)
+        grid.addWidget(self.transp_iterations, 4, 2, 1, 2)
+        self.transp_tol = SciEdit(1.0e-6, minimum=0.0, tooltip=(
+            "TokaMaker's nonlinear tolerance."))
+        grid.addWidget(QtWidgets.QLabel("tolerance"), 5, 0)
+        grid.addWidget(self.transp_tol, 5, 1)
+        self.transp_warm = QtWidgets.QCheckBox("warm start")
+        self.transp_warm.setToolTip(
+            "Start TokaMaker from TRANSP's own flux surfaces. Unticked, it starts "
+            "cold from its default profiles.")
+        grid.addWidget(self.transp_warm, 5, 2, 1, 2)
+
+        note = QtWidgets.QLabel(
+            "TokaMaker re-solves the slice as a fixed-boundary equilibrium from "
+            "TRANSP's boundary, pressure (PMHD_IN), g = R B_phi and I_p, in the "
+            "compute process; the density is TRANSP's NE. Up to a minute at "
+            "production resolution. Threads: OFT_NTHREADS, read once per session.")
+        note.setWordWrap(True)
+        note.setStyleSheet(f"color: {MUTED};")
+        grid.addWidget(note, 6, 0, 1, 4)
+
+        self.transp_edit.editingFinished.connect(self._read_transp_times)
+        for widget in (self.transp_edit, self.transp_time, self.transp_dx,
+                       self.transp_iterations, self.transp_tol, self.transp_warm):
+            self._connect(widget, self._on_input_edit)
+        self.transp_time.valueChanged.connect(self._show_transp_slice)
         return page
 
     def _itpa_page(self) -> QtWidgets.QWidget:
@@ -555,6 +643,12 @@ class EquilibriumWindow(QtWidgets.QMainWindow):
         self.itpa_ns.setValue(s.itpa_ns)
         self.itpa_ntheta.setValue(s.itpa_ntheta)
         self.itpa_m_max.setValue(s.itpa_m_max)
+        self.transp_edit.setText(s.transp_file)
+        self.transp_time.setValue(s.transp_time)
+        self.transp_dx.setValue(s.transp_dx_cm)
+        self.transp_iterations.setValue(s.transp_max_iterations)
+        self.transp_tol.setValue(s.transp_tol)
+        self.transp_warm.setChecked(s.transp_warm_start)
         self.surface_spin.setValue(s.surface_psi_n)
         self.surface_slider.setValue(int(round(s.surface_psi_n * 1000)))
         chosen = set(s.surface_quantities)
@@ -611,6 +705,12 @@ class EquilibriumWindow(QtWidgets.QMainWindow):
         s.itpa_ns = self.itpa_ns.value()
         s.itpa_ntheta = self.itpa_ntheta.value()
         s.itpa_m_max = self.itpa_m_max.value()
+        s.transp_file = self.transp_edit.text().strip()
+        s.transp_time = self.transp_time.value()
+        s.transp_dx_cm = self.transp_dx.value()
+        s.transp_max_iterations = self.transp_iterations.value()
+        s.transp_tol = self.transp_tol.value()
+        s.transp_warm_start = self.transp_warm.isChecked()
         s.surface_psi_n = self.surface_spin.value()
         s.surface_quantities = [
             self.quantity_list.item(row).data(QtCore.Qt.UserRole)
@@ -643,6 +743,7 @@ class EquilibriumWindow(QtWidgets.QMainWindow):
         """Replace every control's value, and load if the state is complete."""
         self.state = state
         self._write_state_to_widgets()
+        self._read_transp_times()
         self._sync_source_page()
         self._draw_all()
         if not self.state.validate():
@@ -653,7 +754,37 @@ class EquilibriumWindow(QtWidgets.QMainWindow):
     def _sync_source_page(self, *_) -> None:
         source = self.source_combo.currentData()
         self.source_stack.setCurrentIndex(SOURCES.index(source))
+        self.boozer_panel.setVisible(source in ("eqdsk", "transp"))
         self.refine_box.setEnabled(source == "eqdsk")
+
+    def _read_transp_times(self, *_) -> None:
+        """Read the chosen TRANSP file's time axis, for the range and the slice."""
+        path = self.transp_edit.text().strip()
+        self._transp_times = None
+        if path and Path(path).is_file():
+            try:
+                times = transp_time_axis(path)
+            except Exception as error:      # not a TRANSP CDF, or unreadable
+                self.transp_times_label.setText(
+                    f"<span style='color:{ERROR}'>Could not read its time axis: "
+                    f"{_escape(error)}</span>")
+                return
+            if times.size:
+                self._transp_times = times
+        self._show_transp_slice()
+
+    def _show_transp_slice(self, *_) -> None:
+        times = self._transp_times
+        if times is None:
+            self.transp_times_label.setText("")
+            return
+        nearest = float(times[np.argmin(np.abs(times - self.transp_time.value()))])
+        text = (f"The file spans {times.min():.4f} - {times.max():.4f} s in "
+                f"{times.size} slices; this loads t = {nearest:.4f} s.")
+        if not times.min() <= self.transp_time.value() <= times.max():
+            text = (f"<span style='color:{ERROR}'>Outside the file's "
+                    f"{times.min():.4f} - {times.max():.4f} s.</span>")
+        self.transp_times_label.setText(text)
 
     def _on_species_edit(self, *_) -> None:
         """Pass the new ions on with the loaded equilibrium; nothing reloads."""
@@ -807,6 +938,9 @@ class EquilibriumWindow(QtWidgets.QMainWindow):
         if "Ip_MA" in s:
             geometry += f", I<sub>p</sub> = {s['Ip_MA']:.3f} MA"
         lines.append(geometry)
+        if "transp_time_s" in s:
+            lines.append(f"TRANSP slice t = {s['transp_time_s']:.4f} s, re-solved by "
+                         f"TokaMaker on a {s['tokamaker_dx_cm']:g} cm mesh")
         if "q_min" in s:
             q = (f"q: {s['q_inner']:.3f} innermost, {s['q_min']:.3f} minimum, "
                  f"{s['q_edge']:.3f} outermost")
@@ -821,11 +955,14 @@ class EquilibriumWindow(QtWidgets.QMainWindow):
         if "q_boozer_vs_file_rms" in s:
             rms = s["q_boozer_vs_file_rms"]
             colour = WARNING if rms > 0.01 else MUTED
-            lines.append(
-                f"<span style='color:{colour}'>Boozer q vs the file's q: "
-                f"{100 * rms:.2f} % RMS"
-                + (" -- an inconsistent equilibrium; TokaMaker can fix it"
-                   if rms > 0.01 else "") + "</span>")
+            if view.reference_label == "file":
+                compared = "Boozer q vs the file's q"
+                advice = " -- an inconsistent equilibrium; TokaMaker can fix it"
+            else:
+                compared = f"Boozer q of the re-solve vs {_escape(view.reference_label)}'s q"
+                advice = " -- the re-solved equilibrium does not keep TRANSP's q"
+            lines.append(f"<span style='color:{colour}'>{compared}: {100 * rms:.2f} % RMS"
+                         + (advice if rms > 0.01 else "") + "</span>")
         if view.density_is_placeholder:
             lines.append(f"<span style='color:{WARNING}'>No density profile: a "
                          f"uniform placeholder is used. Geometry only -- the solver "
@@ -962,7 +1099,8 @@ class EquilibriumWindow(QtWidgets.QMainWindow):
             ax.plot(x, p["q"], color=SURFACE_COLOUR, label="Boozer")
             if view.file_q is not None:
                 fx = np.sqrt(view.file_q[0]) if kind == "rho_pol" else view.file_q[0]
-                ax.plot(fx, view.file_q[1], color=SPOKE_COLOUR, ls="--", lw=1.0, label="file")
+                ax.plot(fx, view.file_q[1], color=SPOKE_COLOUR, ls="--", lw=1.0,
+                        label=view.reference_label)
             overlay(ax, "q")
             ax.set_title("safety factor q", fontsize=9)
             ax.legend(fontsize=7, frameon=False)
@@ -1225,6 +1363,15 @@ class EquilibriumWindow(QtWidgets.QMainWindow):
             "Equilibria (*.eqdsk *.geqdsk *.gfile g*);;All files (*)")
         if path:
             self.eqdsk_edit.setText(path)
+            self._on_input_edit()
+
+    def _browse_transp(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Open TRANSP output", self.transp_edit.text() or str(Path.cwd()),
+            "TRANSP output (*.CDF *.cdf *.nc);;All files (*)")
+        if path:
+            self.transp_edit.setText(path)
+            self._read_transp_times()
             self._on_input_edit()
 
     def _browse_density(self) -> None:
