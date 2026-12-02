@@ -50,16 +50,16 @@ def _eigh_signed_definite(A: np.ndarray, B: np.ndarray) -> np.ndarray:
 
 class superContinuum:
     """The sound-Alfven continuum of a superEquilibrium, for any toroidal mode number."""
-    def __init__(self, equ: superEquilibrium, gamma_s: float=GAMMA_S, species: str=SPECIES,
-                 dense: bool=True):
+    def __init__(self, equ: superEquilibrium, gamma_s: float=GAMMA_S, 
+                 species: str=SPECIES):
         """
         Initializes the class by calling the superEquilibrium constructor and
         setting the parameters for the continuum solver.
 
         Parameters
         ----------
-        dense: bool
-            Whether to use a dense grid in the radial direction for the continuum solver.
+        equ: superEquilibrium
+            The equilibrium object containing the profiles and geometry of the plasma.
         gamma_s: float
             The adiabatic index for the plasma, typically 5/3 for an ideal monoatomic
             atomic gas.
@@ -70,10 +70,6 @@ class superContinuum:
             The equilibrium object containing the profiles and geometry of the plasma.  
         """
         self.equ = equ
-        self.dense = dense
-        
-        if not dense:
-            raise NotImplementedError("Currently, only the dense option is implemented. The sparse option will be added in future releases.")
 
         if gamma_s < 0.0:
             raise ValueError("The adiabatic index gamma_s should be greater than 0.")
