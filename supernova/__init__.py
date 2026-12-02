@@ -39,5 +39,16 @@ from supernova.solve.multigrid import (
     MultigridSolver,
 )
 from supernova.solve.stability import StabilitySolver
-from supernova.interop.tokamaker import TokamakerEquilibrium
-from supernova.interop.transp import TranspWrapper
+
+
+# This is where the lazy loader goes: let's not load at all times
+# the tokamaker interfaces.
+def __getattr__(name):
+    # TokaMaker support needs the optional 'tokamaker' extra; import on use.
+    if name == "TokamakerEquilibrium":
+        from supernova.interop.tokamaker import TokamakerEquilibrium
+        return TokamakerEquilibrium
+    if name == "TranspWrapper":
+        from supernova.interop.transp import TranspWrapper
+        return TranspWrapper
+    raise AttributeError(f"module 'supernova' has no attribute {name!r}")
