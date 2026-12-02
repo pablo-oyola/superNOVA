@@ -29,3 +29,6 @@ install-stack.log
 !docs/img/*.png
 docs/_build/
 docs/generated/
+
+# Claude Code local settings and worktrees
+.claude/
