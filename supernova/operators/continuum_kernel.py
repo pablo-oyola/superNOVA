@@ -1,5 +1,5 @@
 """
-We build using numba/cupy/accelerator the matrices to solve the continuum spectrum.
+We build using numba/accelerator the matrices to solve the continuum spectrum.
 
 @TODO: We need to introduce sparse-matrix support -
     - Limiting a diagonal coupling, our matrices will diagonal-sparse, which do
