@@ -28,6 +28,83 @@ from unyt import accepts
 from pycocos import Equilibrium
 
 
+def _ray_psi_guess(Rs: np.ndarray, zs: np.ndarray, psi_s: np.ndarray,
+                   psi_axis: float, R: np.ndarray, z: np.ndarray):
+    """
+    Warm-start flux on the nodes (R, z) from nested closed flux surfaces.
+
+    A Delaunay (LinearNDInterpolator) guess over the surface points is flat
+    inside the innermost surface and terraced wherever a triangle has all its
+    corners on one surface. TokaMaker finds saddle points on those flats and
+    takes one for the separatrix
+
+    Along each ray from the centre of the innermost surface this guess falls
+    quadratically inside that surface and linearly between surfaces, so it
+    has one smooth maximum and no flats.
+
+    Parameters
+    ----------
+    Rs, zs : (nsurf, ntheta) arrays
+        The surfaces, innermost first, in metres.
+    psi_s : (nsurf, ntheta) array
+        The guess flux on each surface; it must be constant on a surface and
+        strictly monotone across surfaces.
+    psi_axis : float
+        The guess flux at the centre.
+    R, z : arrays
+        The nodes, in metres.
+
+    Returns
+    -------
+    The flux on the nodes, or None when the surfaces do not allow this guess
+    (flux not constant on a surface or not monotone, a surface not star-shaped
+    about the centre, or surfaces not nested along every ray).
+    """
+    Rs = np.asarray(Rs, dtype=float)
+    zs = np.asarray(zs, dtype=float)
+    psi_s = np.asarray(psi_s, dtype=float)
+    if Rs.ndim != 2 or Rs.shape != zs.shape or Rs.shape != psi_s.shape or Rs.shape[1] < 8:
+        return None
+    # A closed curve sampled on [0, 2 pi] repeats its first point at the end.
+    if np.all(np.hypot(Rs[:, -1] - Rs[:, 0], zs[:, -1] - zs[:, 0]) < 1e-12 * np.abs(Rs).max()):
+        Rs, zs, psi_s = Rs[:, :-1], zs[:, :-1], psi_s[:, :-1]
+    scale = np.abs(psi_s).max() + abs(psi_axis)
+    if np.any(np.ptp(psi_s, axis=1) > 1e-10 * scale):
+        return None
+    levels = psi_s[:, 0]
+    steps = np.diff(np.r_[psi_axis, levels])
+    if not (np.all(steps > 0.0) or np.all(steps < 0.0)):
+        return None
+
+    R0, z0 = Rs[0].mean(), zs[0].mean()
+    alpha = np.mod(np.arctan2(z - z0, R - R0), 2.0 * np.pi)
+    r = np.hypot(R - R0, z - z0)
+
+    guess = np.full(r.shape, levels[-1])      # beyond the last surface
+    placed = np.zeros(r.shape, dtype=bool)
+    r_prev = None
+    for k in range(Rs.shape[0]):
+        a = np.unwrap(np.arctan2(zs[k] - z0, Rs[k] - R0))
+        da = np.diff(a)
+        if not (np.all(da > 0.0) or np.all(da < 0.0)):
+            return None                       # not star-shaped about the centre
+        a = np.mod(a, 2.0 * np.pi)
+        order = np.argsort(a)
+        r_k = np.interp(alpha, a[order], np.hypot(Rs[k] - R0, zs[k] - z0)[order],
+                        period=2.0 * np.pi)
+        if np.any(r_k <= 0.0) or (r_prev is not None and np.any(r_k <= r_prev)):
+            return None                       # not nested along every ray
+        inside = ~placed & (r <= r_k)
+        if r_prev is None:
+            guess[inside] = psi_axis + (levels[0] - psi_axis) * (r[inside] / r_k[inside]) ** 2
+        else:
+            w = (r[inside] - r_prev[inside]) / (r_k[inside] - r_prev[inside])
+            guess[inside] = levels[k - 1] + w * (levels[k] - levels[k - 1])
+        placed |= inside
+        r_prev = r_k
+    return guess
+
+
 class TokamakerEquilibrium:
     """
     This class is a wrapper to re-solve an equilibrium into a given
@@ -82,9 +159,15 @@ class TokamakerEquilibrium:
         if psi_1d.size != gfun.size or psi_1d.size != pres.size:
             raise ValueError("The sizes of psi_1d, gfun and pres do not match.")
 
+        # The warm-start surfaces as (surface, theta), when given that way.
+        self._warm_surfaces = None
         if (psi_r is not None and psi_z is not None and psi is not None):
             if (psi_r.size != psi_z.size or psi_r.size != psi.size):
                 raise ValueError("The sizes of psi_r, psi_z and psi do not match.")
+
+            if psi_r.ndim == 2 and psi_r.shape == psi_z.shape == psi.shape:
+                self._warm_surfaces = (psi_r.to('m').v, psi_z.to('m').v,
+                                       np.asarray(psi.to('Wb/rad').v, dtype=float))
 
             psi_pts = ('point', psi.to('Wb/rad').v.ravel())
             self.Rpsi_warm = xr.DataArray(psi_r.to('m').v.ravel(), dims=['point'],
@@ -176,11 +259,22 @@ class TokamakerEquilibrium:
 
         # Let's check if we have a warm start for the flux.
         if hasattr(self, 'Rpsi_warm') and hasattr(self, 'zpsi_warm'):
-            pts = np.c_[self.Rpsi_warm.values, 
-                        self.zpsi_warm.values]
-            vals = self.psi_edge - self.Rpsi_warm.psi.values
-            psi_guess = LinearNDInterpolator(pts, vals, 
-                                             fill_value=0.0)(self.mygs.r[:, :2])
+            # Interpolated along rays between the surfaces, so the guess has no
+            # flats for TokaMaker to find a false separatrix on (see
+            # _ray_psi_guess). The flux is zero on the axis, as the
+            # normalisation psi_1d / psi_1d[-1] above already assumes.
+            nodes = self.mygs.r[:, :2]
+            psi_guess = None
+            if self._warm_surfaces is not None:
+                Rs, zs, psi_s = self._warm_surfaces
+                psi_guess = _ray_psi_guess(Rs, zs, self.psi_edge - psi_s, self.psi_edge,
+                                           nodes[:, 0], nodes[:, 1])
+            if psi_guess is None:
+                pts = np.c_[self.Rpsi_warm.values,
+                            self.zpsi_warm.values]
+                vals = self.psi_edge - self.Rpsi_warm.psi.values
+                psi_guess = LinearNDInterpolator(pts, vals,
+                                                 fill_value=0.0)(nodes)
             self.mygs.set_psi(psi_guess)
 
         self.mygs.settings.pm = False # Do not print the iteration count.
